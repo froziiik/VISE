@@ -1145,6 +1145,11 @@ HRESULT Dx12ImGuiOverlay::install(bool prefer_warp) noexcept
     last_hr_.store(E_NOTIMPL, std::memory_order_relaxed);
     return E_NOTIMPL;
 #else
+    if (try_install_external_host()) {
+        last_hr_.store(S_OK, std::memory_order_relaxed);
+        return S_OK;
+    }
+
     ScopedInternalGuard internal_guard(g_in_overlay_internal);
 
     const Dx12VtableDiscovery disc = probe_dx12_vtables(prefer_warp);
@@ -1355,6 +1360,31 @@ HRESULT Dx12ImGuiOverlay::install_slots(IDXGISwapChain3* swap_chain,
 void Dx12ImGuiOverlay::uninstall() noexcept
 {
     abort_pending_screenshot("DX12 overlay uninstalled");
+    if (external_host_.exchange(false, std::memory_order_acq_rel)) {
+        if (ext_register_ != nullptr)
+            (void)ext_register_(nullptr, nullptr);
+        {
+            SrwExclusiveLock lock(g_overlay_hook_lock);
+            if (g_active_overlay == this)
+                g_active_overlay = nullptr;
+            installed_.store(false, std::memory_order_release);
+        }
+        unhook_wndproc();
+        shutdown_renderer();
+        {
+            std::lock_guard<std::mutex> lock(canvas_mutex_);
+            canvases_.clear();
+            compat_layer_id_.store(0u, std::memory_order_release);
+        }
+        ext_register_ = nullptr;
+        ext_create_tex_ = nullptr;
+        ext_destroy_tex_ = nullptr;
+        ext_submit_ = nullptr;
+        ext_verts_.clear();
+        ext_indices_.clear();
+        ext_cmds_.clear();
+        return;
+    }
     {
         SrwExclusiveLock lock(g_overlay_hook_lock);
         if (!installed_.load(std::memory_order_acquire))
@@ -1934,8 +1964,13 @@ bool Dx12ImGuiOverlay::draw_image_resolved(const std::filesystem::path& target,
     (void)r; (void)g; (void)b; (void)a;
     return false;
 #else
-    if (!srv_heap_ || !device_ || !command_list_ || ImGui::GetCurrentContext() == nullptr)
+    const bool is_ext = external_host_.load(std::memory_order_acquire);
+    if (is_ext) {
+        if (!ext_create_tex_ || ImGui::GetCurrentContext() == nullptr)
+            return false;
+    } else if (!srv_heap_ || !device_ || !command_list_ || ImGui::GetCurrentContext() == nullptr) {
         return false;
+    }
     if (!are_finite_floats({x, y, w, h, r, g, b, a}) || w <= 0.0f)
         return false;
     if (!has_allowed_extension(target, {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff"}))
@@ -1945,17 +1980,19 @@ bool Dx12ImGuiOverlay::draw_image_resolved(const std::filesystem::path& target,
     const std::string key(reinterpret_cast<const char*>(key_u8.data()), key_u8.size());
     auto found = images_.find(key);
     if (found == images_.end()) {
-        // Bail before decoding/uploading when the shared heap is full: a failed
-        // load is not cached, so this would otherwise repeat every frame.
-        bool has_slot = false;
-        for (uint32_t i = 0u; i < srv_heap_capacity; ++i) {
-            if (!srv_used_mask_.test(i)) {
-                has_slot = true;
-                break;
+        if (!is_ext) {
+            // Bail before decoding/uploading when the shared heap is full: a failed
+            // load is not cached, so this would otherwise repeat every frame.
+            bool has_slot = false;
+            for (uint32_t i = 0u; i < srv_heap_capacity; ++i) {
+                if (!srv_used_mask_.test(i)) {
+                    has_slot = true;
+                    break;
+                }
             }
+            if (!has_slot)
+                return false;
         }
-        if (!has_slot)
-            return false;
         IWICImagingFactory* factory = wic_factory();
         if (factory == nullptr)
             return false;
@@ -1988,6 +2025,22 @@ bool Dx12ImGuiOverlay::draw_image_resolved(const std::filesystem::path& target,
                                    WICBitmapPaletteTypeCustom);
         if (FAILED(hr))
             return false;
+
+        if (is_ext) {
+            const UINT stride = width * 4u;
+            std::vector<uint8_t> pixels(static_cast<std::size_t>(stride) * height);
+            hr = converter->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size()), pixels.data());
+            if (FAILED(hr))
+                return false;
+            const uint64_t handle = ext_create_tex_(width, height, pixels.data());
+            if (handle == 0u)
+                return false;
+            CachedTexture cached{};
+            cached.gpu.ptr = handle;
+            cached.width = static_cast<int>(width);
+            cached.height = static_cast<int>(height);
+            found = images_.emplace(key, std::move(cached)).first;
+        } else {
 
         D3D12_RESOURCE_DESC desc{};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -2100,6 +2153,7 @@ bool Dx12ImGuiOverlay::draw_image_resolved(const std::filesystem::path& target,
         // No second queue or CPU wait is needed inside Present.
         command_list_->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
         command_list_->ResourceBarrier(1u, &barrier);
+        }
     }
 
     float draw_h = h;
@@ -2464,6 +2518,23 @@ bool Dx12ImGuiOverlay::ensure_canvas_gpu_locked(LiveCanvas& canvas) noexcept
     (void)canvas;
     return false;
 #else
+    if (external_host_.load(std::memory_order_acquire)) {
+        if (!ext_create_tex_ || canvas.width == 0u || canvas.height == 0u || canvas.staging.empty())
+            return false;
+        if (!canvas.gpu_ready || canvas.dirty) {
+            if (canvas.srv_gpu.ptr != 0u && ext_destroy_tex_ != nullptr) {
+                ext_destroy_tex_(canvas.srv_gpu.ptr);
+                canvas.srv_gpu.ptr = 0u;
+            }
+            const uint64_t handle = ext_create_tex_(canvas.width, canvas.height, canvas.staging.data());
+            if (handle == 0u)
+                return false;
+            canvas.srv_gpu.ptr = handle;
+            canvas.gpu_ready = true;
+            canvas.dirty = false;
+        }
+        return true;
+    }
     if (canvas.gpu_ready)
         return true;
     if (canvas.gpu_failed || !device_ || !srv_heap_)
@@ -2761,6 +2832,10 @@ void Dx12ImGuiOverlay::release_canvas_gpu_resources() noexcept
             canvas.upload_buffers[i].Reset();
         }
         canvas.texture.Reset();
+        if (external_host_.load(std::memory_order_acquire) &&
+            canvas.srv_gpu.ptr != 0u && ext_destroy_tex_ != nullptr) {
+            ext_destroy_tex_(canvas.srv_gpu.ptr);
+        }
         canvas.srv_cpu.ptr = 0u;
         canvas.srv_gpu.ptr = 0u;
         canvas.gpu_ready = false;
@@ -2956,22 +3031,25 @@ void add_crisp_default_font(ImGuiIO& io, float ui_scale)
 void Dx12ImGuiOverlay::rebuild_custom_fonts()
 {
 #if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
+    const bool is_ext = external_host_.load(std::memory_order_acquire);
     {
         std::lock_guard<std::mutex> lock(font_mutex_);
-        if (!fonts_dirty_ || imgui_ctx_ == nullptr || !imgui_dx12_init_)
+        if (!fonts_dirty_ || imgui_ctx_ == nullptr || (!is_ext && !imgui_dx12_init_))
             return;
     }
 
-    if (fence_ && fence_->GetCompletedValue() < next_fence_value_.load(std::memory_order_acquire))
+    if (!is_ext && fence_ && fence_->GetCompletedValue() < next_fence_value_.load(std::memory_order_acquire))
         return;
     ImGui::SetCurrentContext(imgui_ctx_);
-    // Dear ImGui 1.91.6 calls SrvDescriptorFreeFn on the font SRV inside
-    // InvalidateDeviceObjects() but reuses the same handle without reallocating
-    // in CreateDeviceObjects(). Keep the slot marked occupied across the rebuild
-    // so subsequent textures/canvases never overwrite the font atlas SRV.
-    keep_font_srv_slot_ = true;
-    ImGui_ImplDX12_InvalidateDeviceObjects();
-    keep_font_srv_slot_ = false;
+    if (!is_ext) {
+        // Dear ImGui 1.91.6 calls SrvDescriptorFreeFn on the font SRV inside
+        // InvalidateDeviceObjects() but reuses the same handle without reallocating
+        // in CreateDeviceObjects(). Keep the slot marked occupied across the rebuild
+        // so subsequent textures/canvases never overwrite the font atlas SRV.
+        keep_font_srv_slot_ = true;
+        ImGui_ImplDX12_InvalidateDeviceObjects();
+        keep_font_srv_slot_ = false;
+    }
 
     ImGuiIO& io = ImGui::GetIO();
     io.Fonts->Clear();
@@ -3032,7 +3110,11 @@ void Dx12ImGuiOverlay::rebuild_custom_fonts()
                 entry.failed = true;
             }
         }
-        ImGui_ImplDX12_CreateDeviceObjects();
+        if (is_ext) {
+            upload_external_font_atlas_locked();
+        } else {
+            ImGui_ImplDX12_CreateDeviceObjects();
+        }
         fonts_dirty_ = false;
     }
 #endif
@@ -4028,6 +4110,16 @@ void Dx12ImGuiOverlay::shutdown_renderer() noexcept
     keep_font_srv_slot_ = false;
     release_screenshot_gpu_resources();
     release_canvas_gpu_resources();
+    if (ext_destroy_tex_ != nullptr) {
+        if (ext_font_tex_ != 0u) {
+            ext_destroy_tex_(ext_font_tex_);
+            ext_font_tex_ = 0u;
+        }
+        for (auto& kv : images_) {
+            if (kv.second.gpu.ptr != 0u)
+                ext_destroy_tex_(kv.second.gpu.ptr);
+        }
+    }
     images_.clear();
     rtv_heap_.Reset();
     srv_heap_.Reset();
@@ -4662,6 +4754,227 @@ HRESULT WINAPI Dx12ImGuiOverlay::detour_resize_buffers(IDXGISwapChain* swap_chai
     if (lost_overlay != nullptr)
         lost_overlay->handle_device_lost(hr);
     return hr;
+}
+
+bool Dx12ImGuiOverlay::try_install_external_host() noexcept
+{
+#if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
+    return false;
+#else
+    const HMODULE exe = GetModuleHandleW(nullptr);
+    if (exe == nullptr)
+        return false;
+    const auto reg = reinterpret_cast<ExtRegisterFn>(GetProcAddress(exe, "winmac_overlay_register"));
+    const auto create_tex = reinterpret_cast<ExtCreateTexFn>(GetProcAddress(exe, "winmac_overlay_create_texture"));
+    const auto destroy_tex = reinterpret_cast<ExtDestroyTexFn>(GetProcAddress(exe, "winmac_overlay_destroy_texture"));
+    const auto submit = reinterpret_cast<ExtSubmitFn>(GetProcAddress(exe, "winmac_overlay_submit"));
+    if (!reg || !create_tex || !destroy_tex || !submit)
+        return false;
+
+    ext_register_ = reg;
+    ext_create_tex_ = create_tex;
+    ext_destroy_tex_ = destroy_tex;
+    ext_submit_ = submit;
+    external_host_.store(true, std::memory_order_release);
+
+    {
+        SrwExclusiveLock lock(g_overlay_hook_lock);
+        g_active_overlay = this;
+        installed_.store(true, std::memory_order_release);
+    }
+
+    if (reg(&Dx12ImGuiOverlay::external_tick_trampoline, this) == 0) {
+        {
+            SrwExclusiveLock lock(g_overlay_hook_lock);
+            if (g_active_overlay == this)
+                g_active_overlay = nullptr;
+            installed_.store(false, std::memory_order_release);
+        }
+        external_host_.store(false, std::memory_order_release);
+        ext_register_ = nullptr;
+        ext_create_tex_ = nullptr;
+        ext_destroy_tex_ = nullptr;
+        ext_submit_ = nullptr;
+        return false;
+    }
+    return true;
+#endif
+}
+
+void __cdecl Dx12ImGuiOverlay::external_tick_trampoline(void* user, void* hwnd,
+                                                        uint32_t width, uint32_t height) noexcept
+{
+    if (user == nullptr)
+        return;
+    static_cast<Dx12ImGuiOverlay*>(user)->on_external_tick(
+        static_cast<HWND>(hwnd), width, height);
+}
+
+void Dx12ImGuiOverlay::upload_external_font_atlas_locked() noexcept
+{
+#if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
+    if (!ext_create_tex_ || imgui_ctx_ == nullptr)
+        return;
+    ImGuiIO& io = ImGui::GetIO();
+    unsigned char* pixels = nullptr;
+    int tex_w = 0;
+    int tex_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &tex_w, &tex_h);
+    if (pixels == nullptr || tex_w <= 0 || tex_h <= 0)
+        return;
+    const uint64_t new_tex = ext_create_tex_(
+        static_cast<uint32_t>(tex_w), static_cast<uint32_t>(tex_h), pixels);
+    if (new_tex == 0u)
+        return;
+    if (ext_font_tex_ != 0u && ext_destroy_tex_ != nullptr)
+        ext_destroy_tex_(ext_font_tex_);
+    ext_font_tex_ = new_tex;
+    io.Fonts->SetTexID(static_cast<ImTextureID>(new_tex));
+#endif
+}
+
+void Dx12ImGuiOverlay::on_external_tick(HWND hwnd, uint32_t width, uint32_t height) noexcept
+{
+#if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
+    (void)hwnd;
+    (void)width;
+    (void)height;
+#else
+    if (!external_host_.load(std::memory_order_acquire) || !ext_submit_ ||
+        hwnd == nullptr || width == 0u || height == 0u) {
+        return;
+    }
+
+    present_calls_.fetch_add(1u, std::memory_order_relaxed);
+    width_.store(width, std::memory_order_relaxed);
+    height_.store(height, std::memory_order_relaxed);
+
+    if (!renderer_ready_.load(std::memory_order_acquire)) {
+        CriticalSectionGuard imgui_guard(imgui_lock_);
+        IMGUI_CHECKVERSION();
+        imgui_ctx_ = ImGui::CreateContext();
+        if (imgui_ctx_ == nullptr)
+            return;
+        ImGui::SetCurrentContext(imgui_ctx_);
+
+        ImGuiIO& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.LogFilename = nullptr;
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+        io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+        apply_vise_dark_theme();
+        add_crisp_default_font(io, font_ui_scale_);
+
+        if (!ImGui_ImplWin32_Init(hwnd)) {
+            ImGui::DestroyContext(imgui_ctx_);
+            imgui_ctx_ = nullptr;
+            return;
+        }
+        imgui_win32_init_ = true;
+        upload_external_font_atlas_locked();
+        hook_wndproc(hwnd);
+        renderer_ready_.store(true, std::memory_order_release);
+    }
+
+    {
+        CriticalSectionGuard imgui_guard(imgui_lock_);
+        if (imgui_ctx_ == nullptr)
+            return;
+        ImGui::SetCurrentContext(imgui_ctx_);
+        rebuild_custom_fonts();
+
+        ImGui_ImplWin32_NewFrame();
+        ImGuiIO& io = ImGui::GetIO();
+        const bool showing_status =
+            use_default_window_.load(std::memory_order_relaxed) &&
+            status_visible_.load(std::memory_order_acquire);
+        io.MouseDrawCursor = visible_.load(std::memory_order_acquire) &&
+                             (showing_status ||
+                              cursor_visible_.load(std::memory_order_acquire));
+
+        if (!(io.DisplaySize.x > 1.0f && io.DisplaySize.y > 1.0f)) {
+            io.DisplaySize = ImVec2(static_cast<float>(width), static_cast<float>(height));
+        }
+        const float vp_w = io.DisplaySize.x;
+        const float vp_h = io.DisplaySize.y;
+        ui_scale_ = 1.0f;
+        g_text_pixel_scale = 1.0f;
+        display_width_.store(vp_w, std::memory_order_relaxed);
+        display_height_.store(vp_h, std::memory_order_relaxed);
+
+        ImGui::NewFrame();
+        imgui_in_frame_ = true;
+        font_push_depth_ = 0;
+        clip_push_depth_ = 0;
+        draw_overlay_ui();
+        if (ImDrawList* dl = ImGui::GetForegroundDrawList()) {
+            while (clip_push_depth_ > 0) {
+                dl->PopClipRect();
+                --clip_push_depth_;
+            }
+        } else {
+            clip_push_depth_ = 0;
+        }
+        while (font_push_depth_ > 0) {
+            ImGui::PopFont();
+            --font_push_depth_;
+        }
+        ImGui::Render();
+        imgui_in_frame_ = false;
+
+        ImDrawData* dd = ImGui::GetDrawData();
+        ext_verts_.clear();
+        ext_indices_.clear();
+        ext_cmds_.clear();
+        if (dd != nullptr && dd->CmdListsCount > 0) {
+            static_assert(sizeof(ExtOverlayVert) == sizeof(ImDrawVert),
+                          "ExtOverlayVert must match ImDrawVert");
+            for (int l = 0; l < dd->CmdListsCount; ++l) {
+                const ImDrawList* cl = dd->CmdLists[l];
+                if (cl == nullptr)
+                    continue;
+                const int32_t base_vtx = static_cast<int32_t>(ext_verts_.size());
+                const uint32_t base_idx = static_cast<uint32_t>(ext_indices_.size());
+                const std::size_t vc = static_cast<std::size_t>(cl->VtxBuffer.Size);
+                const std::size_t ic = static_cast<std::size_t>(cl->IdxBuffer.Size);
+                if (vc > 0u) {
+                    const std::size_t old_sz = ext_verts_.size();
+                    ext_verts_.resize(old_sz + vc);
+                    std::memcpy(ext_verts_.data() + old_sz, cl->VtxBuffer.Data, vc * sizeof(ExtOverlayVert));
+                }
+                if (ic > 0u) {
+                    const std::size_t old_sz = ext_indices_.size();
+                    ext_indices_.resize(old_sz + ic);
+                    for (std::size_t k = 0u; k < ic; ++k)
+                        ext_indices_[old_sz + k] = static_cast<uint16_t>(cl->IdxBuffer.Data[k]);
+                }
+                for (int c = 0; c < cl->CmdBuffer.Size; ++c) {
+                    const ImDrawCmd& cmd = cl->CmdBuffer[c];
+                    if (cmd.UserCallback != nullptr || cmd.ElemCount == 0u)
+                        continue;
+                    ExtOverlayCmd out{};
+                    out.clip_x = cmd.ClipRect.x - dd->DisplayPos.x;
+                    out.clip_y = cmd.ClipRect.y - dd->DisplayPos.y;
+                    out.clip_z = cmd.ClipRect.z - dd->DisplayPos.x;
+                    out.clip_w = cmd.ClipRect.w - dd->DisplayPos.y;
+                    out.texture_id = static_cast<uint64_t>(cmd.GetTexID());
+                    out.elem_count = cmd.ElemCount;
+                    out.idx_offset = base_idx + cmd.IdxOffset;
+                    out.vtx_offset = base_vtx + static_cast<int32_t>(cmd.VtxOffset);
+                    ext_cmds_.push_back(out);
+                }
+            }
+        }
+        ext_submit_(vp_w, vp_h,
+                    ext_verts_.empty() ? nullptr : ext_verts_.data(),
+                    static_cast<uint32_t>(ext_verts_.size()),
+                    ext_indices_.empty() ? nullptr : ext_indices_.data(),
+                    static_cast<uint32_t>(ext_indices_.size()),
+                    ext_cmds_.empty() ? nullptr : ext_cmds_.data(),
+                    static_cast<uint32_t>(ext_cmds_.size()));
+    }
+    frames_rendered_.fetch_add(1u, std::memory_order_relaxed);
+#endif
 }
 
 } // namespace vise::core

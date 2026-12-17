@@ -497,6 +497,41 @@ private:
     void hook_wndproc(HWND hwnd) noexcept;
     void unhook_wndproc() noexcept;
     void shutdown_renderer() noexcept;
+
+    // Generic external ImGui overlay host (e.g. WinMac native Metal backend).
+    // Discovered dynamically via GetProcAddress(GetModuleHandleW(NULL), ...);
+    // when active, Dear ImGui renders directly through the host without DX12.
+    struct ExtOverlayVert {
+        float x;
+        float y;
+        float u;
+        float v;
+        uint32_t rgba;
+    };
+    struct ExtOverlayCmd {
+        float clip_x;
+        float clip_y;
+        float clip_z;
+        float clip_w;
+        uint64_t texture_id;
+        uint32_t elem_count;
+        uint32_t idx_offset;
+        int32_t vtx_offset;
+        uint32_t _pad;
+    };
+    using ExtTickFn = void(__cdecl*)(void* user, void* hwnd, uint32_t width, uint32_t height);
+    using ExtRegisterFn = int(__cdecl*)(ExtTickFn tick, void* user);
+    using ExtCreateTexFn = uint64_t(__cdecl*)(uint32_t width, uint32_t height, const uint8_t* rgba);
+    using ExtDestroyTexFn = void(__cdecl*)(uint64_t texture_id);
+    using ExtSubmitFn = void(__cdecl*)(float vp_w, float vp_h,
+                                       const ExtOverlayVert* verts, uint32_t vtx_count,
+                                       const uint16_t* indices, uint32_t idx_count,
+                                       const ExtOverlayCmd* cmds, uint32_t cmd_count);
+    bool try_install_external_host() noexcept;
+    static void __cdecl external_tick_trampoline(void* user, void* hwnd,
+                                                 uint32_t width, uint32_t height) noexcept;
+    void on_external_tick(HWND hwnd, uint32_t width, uint32_t height) noexcept;
+    void upload_external_font_atlas_locked() noexcept;
     HRESULT install_slots(IDXGISwapChain3* swap_chain, ID3D12CommandQueue* queue_to_hook,
                           ID3D12CommandQueue* command_queue, const Dx12VtableDiscovery* probe) noexcept;
     void release_pinned_modules() noexcept;
@@ -679,6 +714,17 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Fence> screenshot_fence_;
     HANDLE screenshot_fence_event_ = nullptr;
     UINT64 screenshot_fence_value_ = 0u;
+
+    // External ImGui overlay host state (used when running under WinMac Metal).
+    std::atomic<bool> external_host_{false};
+    ExtRegisterFn ext_register_ = nullptr;
+    ExtCreateTexFn ext_create_tex_ = nullptr;
+    ExtDestroyTexFn ext_destroy_tex_ = nullptr;
+    ExtSubmitFn ext_submit_ = nullptr;
+    uint64_t ext_font_tex_ = 0u;
+    std::vector<ExtOverlayVert> ext_verts_{};
+    std::vector<uint16_t> ext_indices_{};
+    std::vector<ExtOverlayCmd> ext_cmds_{};
 };
 
 // Builds a public ABI 1.4 2D overlay drawing vtable backed by the active DX12 ImGui overlay.

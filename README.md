@@ -32,6 +32,16 @@
 
 ---
 
+## VISEforMac — Fork Mission
+
+**VISEforMac** is a macOS-focused fork of [letilav0/VISE](https://github.com/letilav0/VISE) built to bring full, mod-agnostic VISE scripting, `.asi` plugins, and Dear ImGui overlay support to **Apple Silicon Macs** running **[WinMac](https://github.com/froziiik/WinMac-flash)** (`CrossOver Wine` + `Rosetta 2` + native **Metal**).
+
+- **Native Metal ImGui Overlay (Zero D3DMetal):** When running under WinMac's native Metal backend (`WINMAC_GPU=metal`), `vise_core.dll` automatically detects WinMac's exported `winmac_overlay_*` C ABI and renders Dear ImGui draw lists, custom fonts, WIC images, and `ViceHook` canvases directly on WinMac's existing Metal device — avoiding a second D3D12/D3DMetal device (~300+ MiB GPU memory saved on 16 GB Macs) and compositing cleanly over MetalFX upscaling and frame generation.
+- **Mod-Agnostic:** Every VISE plugin and Luau script (`vise-menu.asi`, `VI-Emotes`, `ViceHook`/Kerosene, and custom HUDs) works out of the box without mod-specific workarounds.
+- **100% Upstream-Compatible:** On Windows (VODKA, LarpCity, etc.), Linux (`PengVIn` / `xmem`), or WinMac's `WINMAC_GPU=d3d12` backend, `vise_core.dll` falls back transparently to the standard DX12 overlay path.
+
+---
+
 **VISE** (*VI Script Extender*) is an open-source mod loader, scripting framework (**hot-reloadable Luau** + **C++ `.asi`/`.so`** + **ViceHook & ScriptHook-VI mod compatibility**), and built-in trainer menu (`vise-menu.asi`) for offline single-player GTA VI (`1.0.2.1`).
 
 It works out of the box on **VODKA**, **LarpCity**, **CNF-Larp**, **DILIH**, **Jaxe**, **Sousa**, **LARPSLOP**, **ReVIctory**, **Vesper**, **VIctory**, and **Linux (`PengVIn` / `xmem`)** — including **VODKA Launcher** and **AmericasLauncher** builds — no patching the game exe, no extra dependencies, just drag and drop. Join the official [**VISE Fluxer Community**](https://fluxer.gg/qVj9nZUv) for mod releases, troubleshooting, and scripting discussion.
