@@ -344,6 +344,7 @@ constexpr uint32_t kDevEvalDefaultTimeoutMs = 2000u;
 constexpr uint32_t kDevEvalMinTimeoutMs = 50u;
 constexpr uint32_t kDevEvalMaxTimeoutMs = 10000u;
 constexpr std::size_t kDevEvalMaxQueuedJobs = 32u;
+constexpr std::size_t kDevEvalRetrySlackBytes = 32u;
 
 std::size_t valid_utf8_seq_len(std::string_view text, std::size_t pos) noexcept
 {
@@ -1625,14 +1626,114 @@ private:
     std::size_t export_call_depth_ = 0;
 };
 
-// Fingerprint the bytes actually compiled, including equal-size edits on filesystems
-// with coarse timestamps. A missing or unreadable dependency can later become usable.
+// Fingerprint the bytes actually compiled. A same-size edit inside the file clock's
+// two-second window still counts. A settled file reuses its hash and is not opened.
+// A missing or unreadable dependency can later become usable.
 using ModuleVersion = std::optional<std::size_t>;
 using ModuleVersions = std::map<std::string, ModuleVersion>;
 constexpr std::size_t max_watched_modules_per_script = 64;
 
+struct ModuleFingerprint {
+    std::uintmax_t file_size = 0;
+    std::filesystem::file_time_type last_write_time{};
+    ModuleVersion version;
+};
+
+using ModuleFingerprintCache = std::map<std::string, ModuleFingerprint>;
+
+struct ModuleStamp {
+    std::uintmax_t file_size = 0;
+    std::filesystem::file_time_type last_write_time{};
+};
+
+ModuleVersion hash_module_source(const std::string& source)
+{
+    return std::hash<std::string>{}(source);
+}
+
+// Size and mtime without opening the file. Symlinks are not modules.
+std::optional<ModuleStamp> module_stamp(const std::filesystem::path& file)
+{
+    std::error_code ec;
+    const auto linked = std::filesystem::symlink_status(file, ec);
+    if (ec || !std::filesystem::is_regular_file(linked))
+        return std::nullopt;
+    const std::filesystem::directory_entry entry(file, ec);
+    if (ec)
+        return std::nullopt;
+    ModuleStamp stamp;
+    stamp.file_size = entry.file_size(ec);
+    if (ec)
+        return std::nullopt;
+    stamp.last_write_time = entry.last_write_time(ec);
+    if (ec)
+        return std::nullopt;
+    return stamp;
+}
+
+void store_module_fingerprint(ModuleFingerprintCache& cache, const std::string& key,
+                              const ModuleStamp& stamp, const std::string& source)
+{
+    ModuleFingerprint fresh;
+    fresh.file_size = stamp.file_size;
+    fresh.last_write_time = stamp.last_write_time;
+    fresh.version = hash_module_source(source);
+    cache.insert_or_assign(key, std::move(fresh));
+}
+
 const char* read_module(const std::filesystem::path& directory, std::string_view name,
-                        std::size_t limit, std::string& source, std::string* file_key = nullptr)
+                        std::size_t limit, std::string& source, std::string* file_key = nullptr);
+
+// Hash of a require() module. Settled files reuse the cached hash and are not opened.
+ModuleVersion module_version_cached(const std::filesystem::path& directory, const std::string& key,
+                                    std::size_t limit, std::string& source, bool force_reload,
+                                    ModuleFingerprintCache& cache)
+{
+    const auto path = vise::luau::resolve_module_path(directory, key);
+    if (!path) {
+        cache.erase(key);
+        return std::nullopt;
+    }
+    const auto stamp = module_stamp(*path);
+    if (!stamp) {
+        cache.erase(key);
+        return std::nullopt;
+    }
+    if (!force_reload) {
+        const auto found = cache.find(key);
+        if (found != cache.end() && found->second.file_size == stamp->file_size &&
+            found->second.last_write_time == stamp->last_write_time &&
+            found->second.version.has_value() &&
+            !vise::luau::metadata_within_grace(stamp->last_write_time)) {
+            return found->second.version;
+        }
+    }
+    if (read_module(directory, key, limit, source) != nullptr) {
+        cache.erase(key);
+        return std::nullopt;
+    }
+    store_module_fingerprint(cache, key, *stamp, source);
+    return hash_module_source(source);
+}
+
+void remember_module_version(ModuleFingerprintCache& cache, const std::filesystem::path& directory,
+                             const std::string& key, const std::string& source)
+{
+    const auto path = vise::luau::resolve_module_path(directory, key);
+    if (!path) {
+        cache.erase(key);
+        return;
+    }
+    const auto stamp = module_stamp(*path);
+    if (!stamp) {
+        cache.erase(key);
+        return;
+    }
+    store_module_fingerprint(cache, key, *stamp, source);
+}
+
+const char* read_module(const std::filesystem::path& directory, std::string_view name,
+                        std::size_t limit, std::string& source, std::string* file_key)
 {
     const auto path = vise::luau::resolve_module_path(directory, name);
     if (!path)
@@ -2037,6 +2138,19 @@ private:
     static int anim_stop(lua_State*);
     static int anim_is_playing(lua_State*);
     static int anim_list_custom(lua_State*);
+    static int anim_graph_list(lua_State*);
+    static int anim_graph_has(lua_State*);
+    static int anim_graph_send_signal(lua_State*);
+    static int anim_graph_trigger_event(lua_State*);
+    static int anim_graph_set_bool(lua_State*);
+    static int anim_graph_set_float(lua_State*);
+    static int anim_graph_set_int(lua_State*);
+    static int anim_graph_set_hash(lua_State*);
+    static int anim_graph_get_bool(lua_State*);
+    static int anim_graph_get_float(lua_State*);
+    static int anim_graph_get_int(lua_State*);
+    static int anim_graph_get_hash(lua_State*);
+    static int anim_graph_request_transition(lua_State*);
     static int anim_pose_set(lua_State*);
     static int anim_pose_clear(lua_State*);
     static int anim_pose_clear_all(lua_State*);
@@ -2935,7 +3049,7 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "wardrobe");
 
-    lua_createtable(vm, 0, 12);
+    lua_createtable(vm, 0, 13);
     lua_pushcfunction(vm, anim_hash, "vise.anim.hash");
     lua_setfield(vm, -2, "hash");
     lua_pushcfunction(vm, anim_dict_exists, "vise.anim.dict_exists");
@@ -2965,6 +3079,35 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "is_available");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "pose");
+    lua_createtable(vm, 0, 13);
+    lua_pushcfunction(vm, anim_graph_list, "vise.anim.graph.list");
+    lua_setfield(vm, -2, "list");
+    lua_pushcfunction(vm, anim_graph_has, "vise.anim.graph.has");
+    lua_setfield(vm, -2, "has");
+    lua_pushcfunction(vm, anim_graph_send_signal, "vise.anim.graph.send_signal");
+    lua_setfield(vm, -2, "send_signal");
+    lua_pushcfunction(vm, anim_graph_trigger_event, "vise.anim.graph.trigger_event");
+    lua_setfield(vm, -2, "trigger_event");
+    lua_pushcfunction(vm, anim_graph_set_bool, "vise.anim.graph.set_bool");
+    lua_setfield(vm, -2, "set_bool");
+    lua_pushcfunction(vm, anim_graph_set_float, "vise.anim.graph.set_float");
+    lua_setfield(vm, -2, "set_float");
+    lua_pushcfunction(vm, anim_graph_set_int, "vise.anim.graph.set_int");
+    lua_setfield(vm, -2, "set_int");
+    lua_pushcfunction(vm, anim_graph_set_hash, "vise.anim.graph.set_hash");
+    lua_setfield(vm, -2, "set_hash");
+    lua_pushcfunction(vm, anim_graph_get_bool, "vise.anim.graph.get_bool");
+    lua_setfield(vm, -2, "get_bool");
+    lua_pushcfunction(vm, anim_graph_get_float, "vise.anim.graph.get_float");
+    lua_setfield(vm, -2, "get_float");
+    lua_pushcfunction(vm, anim_graph_get_int, "vise.anim.graph.get_int");
+    lua_setfield(vm, -2, "get_int");
+    lua_pushcfunction(vm, anim_graph_get_hash, "vise.anim.graph.get_hash");
+    lua_setfield(vm, -2, "get_hash");
+    lua_pushcfunction(vm, anim_graph_request_transition, "vise.anim.graph.request_transition");
+    lua_setfield(vm, -2, "request_transition");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "graph");
     attach_anim_flag_tables(vm);
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "anim");
@@ -4322,6 +4465,61 @@ namespace {
     return true;
 }
 
+[[nodiscard]] bool read_ped_handle(lua_State* vm, int index, vise::NativeHandle& out)
+{
+    std::size_t length = 0;
+    const char* bytes = luaL_checklstring(vm, index, &length);
+    if (length != 16u)
+        luaL_argerror(vm, index, "ped must be a 16-byte handle");
+    std::memcpy(&out.lo, bytes, sizeof(out.lo));
+    std::memcpy(&out.hi, bytes + sizeof(out.lo), sizeof(out.hi));
+    return true;
+}
+
+[[nodiscard]] bool read_graph_i32(lua_State* vm, int index, int32_t& out, bool required)
+{
+    if (!required && lua_isnoneornil(vm, index)) {
+        out = 0;
+        return true;
+    }
+    if (lua_type(vm, index) != LUA_TNUMBER)
+        luaL_typeerror(vm, index, "number");
+    const double value = lua_tonumber(vm, index);
+    if (!std::isfinite(value) || value < -2147483648.0 || value > 2147483647.0 ||
+        std::floor(value) != value) {
+        luaL_error(vm, required ? "value must be an i32" : "duration must be an i32");
+    }
+    out = static_cast<int32_t>(value);
+    return true;
+}
+
+[[nodiscard]] bool read_graph_bool(lua_State* vm, int index, bool& out, bool required)
+{
+    if (!required && lua_isnoneornil(vm, index)) {
+        out = false;
+        return true;
+    }
+    if (lua_type(vm, index) != LUA_TBOOLEAN)
+        luaL_typeerror(vm, index, "boolean");
+    out = lua_toboolean(vm, index) != 0;
+    return true;
+}
+
+[[nodiscard]] bool read_graph_f32(lua_State* vm, int index, float& out)
+{
+    if (lua_type(vm, index) != LUA_TNUMBER)
+        luaL_typeerror(vm, index, "number");
+    const double value = lua_tonumber(vm, index);
+    if (!std::isfinite(value) || value > static_cast<double>(std::numeric_limits<float>::max()) ||
+        value < -static_cast<double>(std::numeric_limits<float>::max())) {
+        luaL_error(vm, "value must be a finite float");
+    }
+    out = static_cast<float>(value);
+    if (!std::isfinite(out))
+        luaL_error(vm, "value must be a finite float");
+    return true;
+}
+
 [[nodiscard]] bool read_exact_u64(lua_State* vm, int index, uint64_t& out)
 {
     const int type = lua_type(vm, index);
@@ -4652,15 +4850,10 @@ int Script::anim_is_playing(lua_State* vm)
     return 1;
 }
 
-int Script::anim_list_custom(lua_State* vm)
+namespace {
+
+void push_custom_anim_list(lua_State* vm, const std::vector<vise::luau::anim::CustomAnimAsset>& assets)
 {
-    std::vector<vise::luau::anim::CustomAnimAsset> assets;
-    try {
-        assets = vise::luau::anim::list_custom_assets();
-    } catch (...) {
-        lua_createtable(vm, 0, 0);
-        return 1;
-    }
     lua_createtable(vm, static_cast<int>(assets.size()), 0);
     for (std::size_t i = 0; i < assets.size(); ++i) {
         const auto& asset = assets[i];
@@ -4692,6 +4885,224 @@ int Script::anim_list_custom(lua_State* vm)
         lua_setfield(vm, -2, "clips");
         lua_rawseti(vm, -2, static_cast<int>(i + 1u));
     }
+}
+
+[[nodiscard]] bool read_graph_key_and_ped(lua_State* vm, vise::NativeHandle& ped, uint32_t& key)
+{
+    (void)read_ped_handle(vm, 1, ped);
+    (void)read_anim_hash_arg(vm, 2, key);
+    return true;
+}
+
+} // namespace
+
+int Script::anim_list_custom(lua_State* vm)
+{
+    std::vector<vise::luau::anim::CustomAnimAsset> assets;
+    try {
+        assets = vise::luau::anim::list_custom_assets();
+    } catch (...) {
+        lua_createtable(vm, 0, 0);
+        return 1;
+    }
+    push_custom_anim_list(vm, assets);
+    return 1;
+}
+
+int Script::anim_graph_list(lua_State* vm)
+{
+    std::vector<vise::luau::anim::CustomAnimAsset> assets;
+    try {
+        assets = vise::luau::anim::list_network_defs();
+    } catch (...) {
+        lua_createtable(vm, 0, 0);
+        return 1;
+    }
+    push_custom_anim_list(vm, assets);
+    return 1;
+}
+
+int Script::anim_graph_has(lua_State* vm)
+{
+    uint32_t hash = 0u;
+    std::string name;
+    bool match_name = false;
+    if (lua_type(vm, 1) == LUA_TSTRING) {
+        std::size_t length = 0;
+        const char* text = lua_tolstring(vm, 1, &length);
+        const std::string_view raw(text != nullptr ? text : "", text != nullptr ? length : 0u);
+        std::size_t begin = 0u;
+        std::size_t end = raw.size();
+        while (begin < end && (raw[begin] == ' ' || raw[begin] == '\t'))
+            ++begin;
+        while (end > begin && (raw[end - 1u] == ' ' || raw[end - 1u] == '\t'))
+            --end;
+        const std::string_view trimmed = raw.substr(begin, end - begin);
+        if (trimmed.empty())
+            luaL_error(vm, "anim hash string is empty");
+        const auto parsed = vise::luau::anim::parse_anim_hash_text(trimmed);
+        if (parsed.kind != vise::luau::anim::HashParseKind::ok)
+            luaL_error(vm, "invalid anim hash");
+        hash = parsed.value;
+        const bool hex = trimmed.size() >= 2u && trimmed[0] == '0' &&
+                         (trimmed[1] == 'x' || trimmed[1] == 'X');
+        if (!hex)
+            name.assign(trimmed.data(), trimmed.size());
+        match_name = !hex;
+    } else {
+        (void)read_anim_hash_arg(vm, 1, hash);
+    }
+    lua_pushboolean(vm, vise::luau::anim::has_network_def(hash, name, match_name) ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_graph_send_signal(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t signal = 0u;
+    (void)read_ped_handle(vm, 1, ped);
+    (void)read_anim_hash_arg(vm, 2, signal);
+    lua_pushboolean(vm, vise::luau::anim::native_send_signal(script(vm).host_, ped, signal) ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_graph_trigger_event(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t event_hash = 0u;
+    (void)read_ped_handle(vm, 1, ped);
+    (void)read_anim_hash_arg(vm, 2, event_hash);
+    lua_pushboolean(
+        vm, vise::luau::anim::native_trigger_blackboard_event(script(vm).host_, ped, event_hash) ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_graph_set_bool(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t key = 0u;
+    bool value = false;
+    int32_t scope = 0;
+    (void)read_graph_key_and_ped(vm, ped, key);
+    (void)read_graph_bool(vm, 3, value, true);
+    (void)read_graph_i32(vm, 4, scope, false);
+    lua_pushboolean(
+        vm, vise::luau::anim::native_set_blackboard_bool(script(vm).host_, ped, key, value, scope) ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_graph_set_float(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t key = 0u;
+    float value = 0.0f;
+    int32_t scope = 0;
+    (void)read_graph_key_and_ped(vm, ped, key);
+    (void)read_graph_f32(vm, 3, value);
+    (void)read_graph_i32(vm, 4, scope, false);
+    lua_pushboolean(
+        vm, vise::luau::anim::native_set_blackboard_float(script(vm).host_, ped, key, value, scope) ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_graph_set_int(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t key = 0u;
+    int32_t value = 0;
+    int32_t scope = 0;
+    (void)read_graph_key_and_ped(vm, ped, key);
+    (void)read_graph_i32(vm, 3, value, true);
+    (void)read_graph_i32(vm, 4, scope, false);
+    lua_pushboolean(
+        vm, vise::luau::anim::native_set_blackboard_int(script(vm).host_, ped, key, value, scope) ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_graph_set_hash(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t key = 0u;
+    uint32_t value = 0u;
+    int32_t scope = 0;
+    (void)read_graph_key_and_ped(vm, ped, key);
+    (void)read_anim_hash_arg(vm, 3, value);
+    (void)read_graph_i32(vm, 4, scope, false);
+    lua_pushboolean(
+        vm, vise::luau::anim::native_set_blackboard_hash(script(vm).host_, ped, key, value, scope) ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_graph_get_bool(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t key = 0u;
+    bool value = false;
+    (void)read_graph_key_and_ped(vm, ped, key);
+    if (!vise::luau::anim::native_get_blackboard_bool(script(vm).host_, ped, key, value)) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, value ? 1 : 0);
+    return 1;
+}
+
+int Script::anim_graph_get_float(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t key = 0u;
+    float value = 0.0f;
+    (void)read_graph_key_and_ped(vm, ped, key);
+    if (!vise::luau::anim::native_get_blackboard_float(script(vm).host_, ped, key, value)) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushnumber(vm, static_cast<double>(value));
+    return 1;
+}
+
+int Script::anim_graph_get_int(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t key = 0u;
+    int32_t value = 0;
+    (void)read_graph_key_and_ped(vm, ped, key);
+    if (!vise::luau::anim::native_get_blackboard_int(script(vm).host_, ped, key, value)) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushnumber(vm, static_cast<double>(value));
+    return 1;
+}
+
+int Script::anim_graph_get_hash(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t key = 0u;
+    uint32_t value = 0u;
+    (void)read_graph_key_and_ped(vm, ped, key);
+    if (!vise::luau::anim::native_get_blackboard_hash(script(vm).host_, ped, key, value)) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushnumber(vm, static_cast<double>(value));
+    return 1;
+}
+
+int Script::anim_graph_request_transition(lua_State* vm)
+{
+    vise::NativeHandle ped{};
+    uint32_t state = 0u;
+    bool p3 = false;
+    bool accepted = false;
+    (void)read_ped_handle(vm, 1, ped);
+    (void)read_anim_hash_arg(vm, 2, state);
+    (void)read_graph_bool(vm, 3, p3, false);
+    if (!vise::luau::anim::native_request_transition(script(vm).host_, ped, state, p3, accepted)) {
+        lua_pushboolean(vm, 0);
+        return 1;
+    }
+    lua_pushboolean(vm, accepted ? 1 : 0);
     return 1;
 }
 
@@ -6907,13 +7318,16 @@ struct Runtime {
     void poll_directory(double dt, bool force_reload = false, std::size_t* reloaded_out = nullptr)
     {
         const bool was_unavailable = directory->unavailable();
-        const auto* sources = directory->poll(force_reload ? 1.0 : dt, true);
+        const auto* sources = directory->poll(force_reload ? 1.0 : dt, true, force_reload);
         if (force_reload && !sources && !directory->unavailable())
-            sources = directory->poll(1.0, true);
+            sources = directory->poll(1.0, true, true);
         if (!was_unavailable && directory->unavailable())
             report_directory_unavailable();
-        if (!sources)
+        if (!sources) {
+            if (directory->unavailable())
+                module_fingerprints.clear();
             return;
+        }
 
         // A file over the source limit is not in `sources`. Treat it like an edit that fails
         // to load: the version that is running keeps running. The exception is a folder at
@@ -6950,9 +7364,10 @@ struct Runtime {
             if (!force_reload && (running || rejected_edit)) {
                 auto version_for = [&](const std::string& key) {
                     auto [it, inserted] = current.try_emplace(key);
-                    if (inserted && !read_module(directory->directory(), key,
-                                                 limits.max_source_bytes, buffer))
-                        it->second = std::hash<std::string>{}(buffer);
+                    if (inserted)
+                        it->second = module_version_cached(directory->directory(), key,
+                                                           limits.max_source_bytes, buffer,
+                                                           force_reload, module_fingerprints);
                     return it->second;
                 };
                 auto matches = [&](const ModuleVersions& dependencies) {
@@ -7007,6 +7422,18 @@ struct Runtime {
                 entry.rejected_source = std::move(candidate_source);
             }
         }
+        std::set<std::string> live_modules;
+        for (const auto& entry : watched) {
+            if (entry.second.active) {
+                for (const auto& dep : entry.second.active->dependencies)
+                    live_modules.insert(dep.first);
+            }
+            for (const auto& dep : entry.second.rejected_modules)
+                live_modules.insert(dep.first);
+        }
+        std::erase_if(module_fingerprints, [&](const auto& item) {
+            return !live_modules.contains(item.first);
+        });
         directory->accept();
     }
 
@@ -7387,6 +7814,8 @@ struct Runtime {
     std::string queued_last_error;
     std::unique_ptr<Script> active;
     std::optional<vise::luau::DirectoryWatch> directory;
+    // require() hashes keyed by the name passed to require(). Settled modules are not opened.
+    ModuleFingerprintCache module_fingerprints;
     vise::luau::LuauLimits limits;
     std::map<std::u8string, WatchedScript> watched;
     // Oversized files already reported; the value is whether a running version was kept.
@@ -7981,11 +8410,17 @@ int Script::require_module(lua_State* vm)
     try {
         const char* error = read_module(self.runtime_->directory->directory(), name_view,
                                         self.runtime_->limits.max_source_bytes, source, &file_key);
+        if (!error) {
+            remember_module_version(self.runtime_->module_fingerprints,
+                                    self.runtime_->directory->directory(), module_key, source);
+        } else {
+            self.runtime_->module_fingerprints.erase(module_key);
+        }
         if (name_len <= vise::luau::max_module_name_bytes &&
             self.dependencies.size() < max_watched_modules_per_script) {
             ModuleVersion version;
             if (!error)
-                version = std::hash<std::string>{}(source);
+                version = hash_module_source(source);
             self.dependencies.try_emplace(module_key, version);
         }
         if (error)
@@ -10565,8 +11000,9 @@ int Script::gameui_picture_bind(lua_State* vm)
 }
 
 // vise.gameui.texture_set(key) -> true (loaded), false (loading), or nil and
-// why. Asks the game to load one of its texture sets and holds it until
-// texture_set_release(key); a set the game has loaded already is not held.
+// why. Asks the game to load one of its texture sets, or one single UI picture,
+// and holds it until texture_set_release(key); one the game has loaded already
+// is not held.
 int Script::gameui_texture_set(lua_State* vm)
 {
     const auto* bridge = gameui_bridge(vm);
@@ -12738,7 +13174,11 @@ VISE_LUAU_DEV_EVAL(const char* code, size_t code_len, uint32_t timeout_ms, char*
         }
 
         const std::string json = build_dev_eval_json(ok, result_json, prints, error, elapsed_ms);
-        return write_dev_json_out(json, out_json, out_cap, out_len);
+        const vise_status_t status = write_dev_json_out(json, out_json, out_cap, out_len);
+        // A retry runs the code again, and its elapsed_ms can have more digits than this one's.
+        if (status == VISE_ERR_OUT_OF_MEMORY && out_len)
+            *out_len += kDevEvalRetrySlackBytes;
+        return status;
     } catch (const std::bad_alloc&) {
         return VISE_ERR_OUT_OF_MEMORY;
     } catch (...) {

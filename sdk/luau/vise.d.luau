@@ -7853,7 +7853,8 @@ type ViseGameUiApi = {
     -- The UI kit's atlas of the game's own font and button icons, built once a session from the
     -- game's files: nil, "building" while it runs; nil, reason when it can't be built (docs/ui/pictures.md).
     game_atlas: () -> (ViseGameUiAtlas?, string?),
-    -- Ask the game to load one of its own texture sets: true once loaded, false while loading.
+    -- Ask the game to load one of its own texture sets, or one single UI picture by its key
+    -- (vise.mm3_64 of the name): true once loaded, false while loading (docs/ui/pictures.md).
     texture_set: (key: ViseGameUiKey) -> (boolean?, string?),
     texture_set_release: (key: ViseGameUiKey) -> (boolean, string?),
     -- Accepting a custom row in the native Phone app queues its contact ID.
@@ -8091,10 +8092,27 @@ type ViseAnimPoseApi = {
     is_available: () -> boolean,
 }
 
+type ViseAnimGraphApi = {
+    list: () -> { ViseAnimCustomAsset },
+    has: (graph: string | number) -> boolean,
+    send_signal: (ped: number | string, signal: string | number) -> boolean,
+    trigger_event: (ped: number | string, event_hash: string | number) -> boolean,
+    set_bool: (ped: number | string, key: string | number, value: boolean, scope: number?) -> boolean,
+    set_float: (ped: number | string, key: string | number, value: number, scope: number?) -> boolean,
+    set_int: (ped: number | string, key: string | number, value: number, scope: number?) -> boolean,
+    set_hash: (ped: number | string, key: string | number, value: string | number, scope: number?) -> boolean,
+    get_bool: (ped: number | string, key: string | number) -> boolean,
+    get_float: (ped: number | string, key: string | number) -> number | boolean,
+    get_int: (ped: number | string, key: string | number) -> number | boolean,
+    get_hash: (ped: number | string, key: string | number) -> number | boolean,
+    request_transition: (ped: number | string, state: string | number, force: boolean?) -> boolean,
+}
+
 type ViseAnimApi = {
     flags: ViseAnimFlags,
     ik_flags: ViseAnimIkFlags,
     pose: ViseAnimPoseApi,
+    graph: ViseAnimGraphApi,
     hash: (value: string | number) -> number,
     dict_exists: (dict: string | number) -> boolean,
     request_dict: (dict: string | number) -> boolean,
